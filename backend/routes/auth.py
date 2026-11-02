@@ -1,3 +1,4 @@
+import os
 from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.orm import Session
 from pydantic import BaseModel
@@ -20,6 +21,10 @@ class UserLogin(BaseModel):
 class Token(BaseModel):
     access_token: str
     token_type: str
+
+class QR2FARequest(BaseModel):
+    token_id: str
+    password: str
 
 class AccountInfo(BaseModel):
     id: int
@@ -142,6 +147,9 @@ async def qr_status(token_id: str, db: Session = Depends(get_db)):
     if status_data["status"] == "pending":
         return {"status": "pending"}
         
+    if status_data["status"] == "password_needed":
+        return {"status": "password_needed", "token_id": token_id}
+
     if status_data["status"] in ["timeout", "failed"]:
         return {"status": status_data["status"], "error": status_data.get("error", "QR Login Failed")}
         
@@ -216,6 +224,94 @@ async def qr_status(token_id: str, db: Session = Depends(get_db)):
             "account_id": account.id,
             "phone": account.phone
         }
+
+@router.post("/qr/2fa")
+async def qr_submit_2fa(req: QR2FARequest, db: Session = Depends(get_db)):
+    """Completes QR login when 2FA two-step password is required."""
+    client = client_manager.clients.get(f"qr_pending_{req.token_id}")
+    if not client:
+        raise HTTPException(status_code=400, detail="QR session expired or not found. Please refresh and scan again.")
+    
+    try:
+        await client.sign_in(password=req.password)
+        me = await client.get_me()
+        phone = me.phone or f"qr_{me.id}"
+        clean_phone = "".join(filter(str.isdigit, str(phone))) or str(me.id)
+        
+        status_data = client_manager.qr_status.get(req.token_id, {})
+        session_name = status_data.get("session_name", f"qr_login_{req.token_id[:8]}")
+        
+        # Remove from pending, store under phone key
+        client_manager.clients.pop(f"qr_pending_{req.token_id}", None)
+        client_manager.clients[f"phone_{clean_phone}"] = client
+        
+        from auth_utils import get_password_hash, create_access_token
+        import secrets
+        
+        username = clean_phone
+        user = db.query(User).filter(User.username == username).first()
+        if not user:
+            random_pass = secrets.token_urlsafe(32)
+            user = User(
+                username=username,
+                hashed_password=get_password_hash(random_pass)
+            )
+            db.add(user)
+            db.commit()
+            db.refresh(user)
+            
+        account = db.query(Account).filter(
+            (Account.phone == str(phone)) | (Account.session_name == session_name)
+        ).first()
+        
+        if not account:
+            account = Account(
+                session_name=session_name,
+                phone=str(phone),
+                user_id=user.id
+            )
+            db.add(account)
+            db.commit()
+            db.refresh(account)
+            init_default_settings(db, account.id)
+        else:
+            account.session_name = session_name
+            account.user_id = user.id
+            account.phone = str(phone)
+            db.commit()
+            db.refresh(account)
+            
+        import asyncio
+        await client_manager.adopt_client(account.id, clean_phone)
+        
+        if account.id not in client_manager.monitoring_tasks or client_manager.monitoring_tasks[account.id].done():
+            client_manager.monitoring_tasks[account.id] = asyncio.create_task(
+                client_manager.start_reply_listener(account.id)
+            )
+
+        async def _initial_startup(account_id: int):
+            import logging
+            log = logging.getLogger(__name__)
+            try:
+                await client_manager.sync_dialogs(account_id)
+            except Exception as e:
+                log.warning(f"Initial sync failed for account {account_id}: {e}")
+
+        asyncio.create_task(_initial_startup(account.id))
+        
+        access_token = create_access_token(data={"sub": user.username})
+        if req.token_id in client_manager.qr_status:
+            del client_manager.qr_status[req.token_id]
+            
+        return {
+            "status": "success",
+            "access_token": access_token,
+            "token_type": "bearer",
+            "account_id": account.id,
+            "phone": account.phone
+        }
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=str(e))
 
 # --- Direct Telegram Login Flow ---
 
@@ -330,7 +426,7 @@ async def logout(account_id: int, db: Session = Depends(get_db), current_user: U
     
     # Delete .session file if it exists
     try:
-        dirname = os.path.dirname(os.path.dirname(__file__)) # Go up from routes/ to backend/
+        dirname = "/app/data" if os.path.exists("/app/data") else os.path.dirname(os.path.dirname(__file__))
         session_path = os.path.join(dirname, f"{session_name}.session")
         if os.path.exists(session_path):
             os.remove(session_path)

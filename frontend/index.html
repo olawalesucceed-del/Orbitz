@@ -156,16 +156,52 @@
           <button id="tab-phone" style="flex:1; padding:10px; background:transparent; color:#64748b; border:none; border-radius:6px; font-family:'Inter'; font-weight:600; cursor:pointer; transition:0.2s;">Phone Number</button>
         </div>
 
-        <!-- Step 1A: QR Code Login -->
-        <div id="auth-qr-section" style="text-align:left;">
-          <div style="background:white; padding:20px; border:1px solid #e2e8f0; border-radius:12px; display:inline-flex; align-items:center; justify-content:center; margin-bottom:16px; min-width:240px; min-height:240px; box-shadow:0 2px 8px rgba(0,0,0,0.04);">
-            <div id="qr-code-container" style="width:200px; height:200px; display:flex; align-items:center; justify-content:center;"></div>
+        <!-- Step 1A: QR Code Login (MASSIVE & CENTERED) -->
+        <div id="auth-qr-section" class="auth-qr-wrapper">
+          <div class="qr-massive-card">
+            <div id="qr-code-container" class="qr-code-box"></div>
+            <!-- Interactive Expired Overlay -->
+            <div id="qr-expired-overlay" class="qr-expired-overlay" style="display:none;">
+              <div class="qr-expired-icon">⌛</div>
+              <div class="qr-expired-title">QR Code Expired</div>
+              <div class="qr-expired-sub">Security tokens refresh every minute</div>
+              <button type="button" id="qr-reload-btn" class="qr-refresh-action-btn">
+                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><path d="M21.5 2v6h-6M21.34 15.57a10 10 0 1 1-.57-8.38l5.67-5.67"/></svg>
+                Refresh QR Code
+              </button>
+            </div>
           </div>
-          <div class="auth-footer-text" style="margin-top:0;">Open Telegram on your phone.<br/>Go to <b>Settings > Devices > Link Desktop Device</b><br/>and scan this code.</div>
-          <div id="qr-loader" style="margin-top:14px; display:flex; justify-content:flex-start; align-items:center; gap:8px;">
-             <div class="spinner" style="width:16px; height:16px; border-width:2px; border-top-color:#3b82f6;"></div>
-             <span style="font-size:13px; color:#64748b; font-weight:500;">Waiting for scan...</span>
+
+          <div id="qr-loader" class="qr-status-pill">
+            <span class="qr-status-pulse"></span>
+            <span class="qr-status-text">Ready for scan • Instant sync</span>
           </div>
+
+          <!-- Step-by-Step Scan Instructions -->
+          <div class="qr-instructions-stack">
+            <div class="qr-instruction-row">
+              <span class="qr-step-num">1</span>
+              <span class="qr-step-desc">Open <strong>Telegram</strong> on your phone</span>
+            </div>
+            <div class="qr-instruction-row">
+              <span class="qr-step-num">2</span>
+              <span class="qr-step-desc">Go to <strong>Settings</strong> ➔ <strong>Devices</strong></span>
+            </div>
+            <div class="qr-instruction-row">
+              <span class="qr-step-num">3</span>
+              <span class="qr-step-desc">Tap <strong>Link Desktop Device</strong> & scan this QR</span>
+            </div>
+          </div>
+
+          <!-- QR 2FA Password Form (Hidden until Telegram prompts for 2FA password) -->
+          <form id="qr-2fa-form" class="qr-2fa-container" style="display:none;">
+            <div class="qr-2fa-badge">🔐 Cloud Password Required</div>
+            <div class="qr-2fa-hint">Your Telegram account has Two-Step Verification enabled. Enter your password to complete login.</div>
+            <div class="form-group" style="margin-bottom:14px;">
+              <input type="password" id="qr-2fa-password" required placeholder="Enter your 2FA password" autocomplete="current-password" style="height:52px; font-size:16px;">
+            </div>
+            <button type="submit" id="qr-2fa-submit" class="btn btn-primary" style="width:100%; height:52px; font-weight:700;">Complete Verification & Login →</button>
+          </form>
         </div>
 
         <!-- Step 1B: Phone Number Login -->

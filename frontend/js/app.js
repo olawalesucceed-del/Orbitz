@@ -3,9 +3,19 @@
  */
 
 let API = '';
+function isLocalNetwork(hostname) {
+    if (!hostname) return true;
+    return hostname === 'localhost' || 
+           hostname === '127.0.0.1' || 
+           hostname.endsWith('.local') ||
+           /^192\.168\./.test(hostname) ||
+           /^10\./.test(hostname) ||
+           /^172\.(1[6-9]|2[0-9]|3[0-1])\./.test(hostname);
+}
+
 if (window.location.protocol === 'file:') {
     API = 'http://localhost:8000';
-} else if (window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1' || window.location.hostname.startsWith('192.168.')) {
+} else if (isLocalNetwork(window.location.hostname)) {
     if (window.location.port !== '8000') {
         API = window.location.protocol + '//' + window.location.hostname + ':8000';
     }
@@ -310,66 +320,143 @@ document.getElementById('tab-phone')?.addEventListener('click', () => {
 
 // ─── QR Auth Flow ───────────────────────────────────────────────────────────
 async function startQrFlow() {
-    if(qrPollInterval) clearInterval(qrPollInterval);
+    if (qrPollInterval) {
+        clearInterval(qrPollInterval);
+        qrPollInterval = null;
+    }
     const container = document.getElementById('qr-code-container');
     const loader = document.getElementById('qr-loader');
-    if(!container) return;
+    const expiredOverlay = document.getElementById('qr-expired-overlay');
+    const form2fa = document.getElementById('qr-2fa-form');
     
-    container.innerHTML = '<div class="spinner" style="width:32px;height:32px;border-width:3px;border-top-color:#3b82f6;"></div>';
-    if(loader) loader.style.display = 'none';
+    if (expiredOverlay) expiredOverlay.style.display = 'none';
+    if (form2fa) form2fa.style.display = 'none';
+    if (!container) return;
+    
+    container.innerHTML = '<div class="spinner" style="width:44px;height:44px;border-width:3px;border-top-color:#0284c7;"></div>';
+    if (loader) loader.style.display = 'none';
     
     try {
         const res = await apiFetch('/auth/qr/start', { method: 'POST' });
-        if(res && res.success) {
+        if (res && res.success) {
             container.innerHTML = '';
-            if(typeof QRCode === 'undefined') {
-                container.innerHTML = '<div style="color:#ef4444;font-size:13px;padding:10px;">QR library failed to load.<br>Please refresh the page.</div>';
+            if (typeof QRCode === 'undefined') {
+                container.innerHTML = '<div style="color:#ef4444;font-size:14px;padding:12px;font-weight:600;text-align:center;">QR library failed to load.<br>Please refresh the page.</div>';
                 return;
             }
+
+            // MASSIVE 286px QR Code with Medium error correction for effortless camera detection
             new QRCode(container, {
                 text: res.url,
-                width: 200,
-                height: 200,
-                colorDark : "#000000",
-                colorLight : "#ffffff",
-                correctLevel : QRCode.CorrectLevel.H
+                width: 286,
+                height: 286,
+                colorDark: "#000000",
+                colorLight: "#ffffff",
+                correctLevel: QRCode.CorrectLevel.M
             });
             currentQrToken = res.token_id;
-            if(loader) loader.style.display = 'flex';
+            if (loader) loader.style.display = 'inline-flex';
             
-            // Start Polling
+            // Start Polling every 2s
             qrPollInterval = setInterval(pollQrStatus, 2000);
         } else {
             const errMsg = res?.detail || res?.error || 'QR generation failed';
-            container.innerHTML = `<div style="color:#ef4444;font-size:13px;padding:10px;text-align:center;">${errMsg}<br><br><button onclick="startQrFlow()" style="padding:8px 16px;background:#0f172a;color:white;border:none;border-radius:8px;cursor:pointer;font-size:13px;">Retry</button></div>`;
+            container.innerHTML = `<div style="color:#ef4444;font-size:14px;padding:16px;text-align:center;font-weight:600;">${errMsg}<br><br><button onclick="startQrFlow()" class="qr-refresh-action-btn" style="margin:0 auto;">Retry</button></div>`;
             showToast(errMsg, 'error');
         }
-    } catch(e) {
-        container.innerHTML = '<div style="color:#ef4444;font-size:13px;padding:10px;text-align:center;">Cannot connect to server.<br>Make sure the backend is running.<br><br><button onclick="startQrFlow()" style="padding:8px 16px;background:#0f172a;color:white;border:none;border-radius:8px;cursor:pointer;font-size:13px;">Retry</button></div>';
+    } catch (e) {
+        container.innerHTML = '<div style="color:#ef4444;font-size:14px;padding:16px;text-align:center;font-weight:600;">Cannot connect to backend server.<br><span style="font-size:12px;font-weight:400;color:#64748b;">Ensure the backend is running on port 8000.</span><br><br><button onclick="startQrFlow()" class="qr-refresh-action-btn" style="margin:0 auto;">Retry</button></div>';
     }
 }
 
 async function pollQrStatus() {
-    if(!currentQrToken) return;
+    if (!currentQrToken) return;
     try {
         const res = await apiFetch(`/auth/qr/status/${currentQrToken}`);
-        if(res && res.status === 'success') {
+        if (res && res.status === 'success') {
             clearInterval(qrPollInterval);
+            qrPollInterval = null;
             localStorage.setItem('token', res.access_token);
             currentToken = res.access_token;
             document.getElementById('auth-overlay').style.display = 'none';
             showToast('Login successful! Welcome to Scoutrix.', 'success');
             navigate('dashboard');
             setTimeout(show2027AdvisoryModal, 400);
+        } else if (res && res.status === 'password_needed') {
+            // Two-Factor Authentication required for this Telegram account
+            clearInterval(qrPollInterval);
+            qrPollInterval = null;
+            const loader = document.getElementById('qr-loader');
+            if (loader) loader.style.display = 'none';
+            const form2fa = document.getElementById('qr-2fa-form');
+            if (form2fa) {
+                form2fa.style.display = 'block';
+                const passInput = document.getElementById('qr-2fa-password');
+                if (passInput) passInput.focus();
+            }
+            showToast('Two-factor authentication required. Enter your password below.', 'info');
         } else if (res && (res.status === 'timeout' || res.status === 'failed')) {
             clearInterval(qrPollInterval);
-            showToast('QR Login expired or failed. Generating a new one...', 'warning');
-            startQrFlow();
+            qrPollInterval = null;
+            const expiredOverlay = document.getElementById('qr-expired-overlay');
+            if (expiredOverlay) {
+                expiredOverlay.style.display = 'flex';
+            } else {
+                showToast('QR code expired. Refreshing...', 'warning');
+                startQrFlow();
+            }
         }
-    } catch(e) {
-        // Ignore network blips during polling
+    } catch (e) {
+        // Ignore minor network hiccups during polling
     }
 }
+
+// Handle QR 2FA submission
+document.getElementById('qr-2fa-form')?.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const passInput = document.getElementById('qr-2fa-password');
+    const btn = document.getElementById('qr-2fa-submit');
+    const password = passInput ? passInput.value.trim() : '';
+
+    if (!password) {
+        showToast('Please enter your 2FA password', 'warning');
+        return;
+    }
+
+    btn.disabled = true;
+    btn.innerHTML = '<div class="spinner" style="width:18px;height:18px;margin-right:10px"></div> VERIFYING...';
+
+    try {
+        const res = await apiFetch('/auth/qr/2fa', {
+            method: 'POST',
+            body: JSON.stringify({
+                token_id: currentQrToken,
+                password: password
+            })
+        });
+
+        if (res && res.access_token) {
+            localStorage.setItem('token', res.access_token);
+            currentToken = res.access_token;
+            document.getElementById('auth-overlay').style.display = 'none';
+            showToast('Login successful! Welcome to Scoutrix.', 'success');
+            navigate('dashboard');
+            setTimeout(show2027AdvisoryModal, 400);
+        } else {
+            showToast(res?.detail || res?.error || 'Invalid 2FA password', 'error');
+        }
+    } catch (err) {
+        showToast('Network error during 2FA verification.', 'error');
+    } finally {
+        btn.disabled = false;
+        btn.textContent = 'Complete Verification & Login →';
+    }
+});
+
+// Refresh button on QR expired overlay
+document.getElementById('qr-reload-btn')?.addEventListener('click', () => {
+    startQrFlow();
+});
 
 // Step 1: Request Code (Phone Flow)
 document.getElementById('auth-phone-form')?.addEventListener('submit', async (e) => {

@@ -170,12 +170,51 @@ class TelegramClientManager:
     # Global dictionary to hold QR login statuses
     qr_status: Dict[str, dict] = {}
 
+    def cleanup_orphaned_qr_sessions(self, db):
+        """Removes leftover qr_login_*.session files that are not registered in the accounts table."""
+        try:
+            active_sessions = set(r[0] for r in db.query(Account.session_name).all() if r[0])
+            dirname = "/app/data" if os.path.exists("/app/data") else os.path.dirname(__file__)
+            if not os.path.exists(dirname):
+                return
+            for fname in os.listdir(dirname):
+                if fname.startswith("qr_login_") and fname.endswith(".session"):
+                    sess_name = fname[:-8]
+                    if sess_name not in active_sessions:
+                        if self._prewarmed_qr and self._prewarmed_qr.get("session_name") == sess_name:
+                            continue
+                        full_p = os.path.join(dirname, fname)
+                        try:
+                            os.remove(full_p)
+                        except Exception:
+                            pass
+        except Exception as e:
+            logger.warning(f"Error during orphaned QR session cleanup: {e}")
+
     async def prewarm_qr(self):
         """Pre-connects a client in advance so /auth/qr/start is instant."""
         import time, uuid
         async with self._prewarming_lock:
             if self._prewarmed_qr:
-                return
+                client = self._prewarmed_qr.get("client")
+                if client and client.is_connected():
+                    return
+                # If disconnected or dead, clean up previous
+                try:
+                    await client.disconnect()
+                except Exception:
+                    pass
+                try:
+                    client.session.close()
+                except Exception:
+                    pass
+                sess_path = self._prewarmed_qr.get("session_path")
+                if sess_path and os.path.exists(sess_path):
+                    try:
+                        os.remove(sess_path)
+                    except Exception:
+                        pass
+                self._prewarmed_qr = None
             
             token_id = str(uuid.uuid4())
             api_id = int(os.getenv("TELEGRAM_API_ID", 0))
@@ -203,6 +242,15 @@ class TelegramClientManager:
                     await client.disconnect()
                 except Exception:
                     pass
+                try:
+                    client.session.close()
+                except Exception:
+                    pass
+                if os.path.exists(session_path):
+                    try:
+                        os.remove(session_path)
+                    except Exception:
+                        pass
 
     async def request_qr_login(self) -> dict:
         """Starts a QR login flow and returns the tracking token and URL."""
@@ -217,14 +265,28 @@ class TelegramClientManager:
             session_path = candidate["session_path"]
             
             try:
+                if not client.is_connected():
+                    await client.connect()
                 qr = await client.qr_login()
-                self.qr_status[token_id] = {"status": "pending", "session_name": session_name}
+                self.qr_status[token_id] = {"status": "pending", "session_name": session_name, "session_path": session_path}
                 asyncio.create_task(self._wait_for_qr(client, qr, token_id, session_name, session_path))
                 asyncio.create_task(self.prewarm_qr())
                 return {"success": True, "token_id": token_id, "url": qr.url}
             except Exception as e:
                 logger.error(f"Failed to fetch QR on prewarmed client: {e}")
-                await client.disconnect()
+                try:
+                    await client.disconnect()
+                except Exception:
+                    pass
+                try:
+                    client.session.close()
+                except Exception:
+                    pass
+                if os.path.exists(session_path):
+                    try:
+                        os.remove(session_path)
+                    except Exception:
+                        pass
                 # Fallthrough to standard generation if prewarmed fails
 
         # Fallback if no prewarmed client is ready
@@ -244,12 +306,25 @@ class TelegramClientManager:
             await client.connect()
             qr = await client.qr_login()
             
-            self.qr_status[token_id] = {"status": "pending", "session_name": session_name}
+            self.qr_status[token_id] = {"status": "pending", "session_name": session_name, "session_path": session_path}
             asyncio.create_task(self._wait_for_qr(client, qr, token_id, session_name, session_path))
             asyncio.create_task(self.prewarm_qr())
             return {"success": True, "token_id": token_id, "url": qr.url}
         except Exception as e:
             logger.error(f"Failed to start QR login: {e}")
+            try:
+                await client.disconnect()
+            except Exception:
+                pass
+            try:
+                client.session.close()
+            except Exception:
+                pass
+            if os.path.exists(session_path):
+                try:
+                    os.remove(session_path)
+                except Exception:
+                    pass
             return {"success": False, "error": str(e)}
 
 
@@ -260,30 +335,59 @@ class TelegramClientManager:
             # If wait() completes without raising, the login is successful!
             me = await client.get_me()
             phone = me.phone or f"qr_{me.id}"
-            clean_phone = "".join(filter(str.isdigit, str(phone)))
+            clean_phone = "".join(filter(str.isdigit, str(phone))) or str(me.id)
             
             # Keep client alive in the transient cache for adopt_client()
             self.clients[f"phone_{clean_phone}"] = client
             
             self.qr_status[token_id] = {
                 "status": "success",
-                "phone": phone,
+                "phone": str(phone),
                 "clean_phone": clean_phone,
                 "username": me.username,
                 "first_name": me.first_name,
                 "session_name": session_name
             }
+        except SessionPasswordNeededError:
+            logger.info(f"QR login for {token_id} requires 2FA password")
+            self.clients[f"qr_pending_{token_id}"] = client
+            self.qr_status[token_id] = {
+                "status": "password_needed",
+                "token_id": token_id,
+                "session_name": session_name,
+                "session_path": session_path
+            }
         except asyncio.TimeoutError:
             self.qr_status[token_id] = {"status": "timeout"}
-            await client.disconnect()
+            try:
+                await client.disconnect()
+            except Exception:
+                pass
+            try:
+                client.session.close()
+            except Exception:
+                pass
             if session_path and os.path.exists(session_path):
-                os.remove(session_path)
+                try:
+                    os.remove(session_path)
+                except Exception:
+                    pass
         except Exception as e:
             logger.error(f"QR login wait failed: {e}")
             self.qr_status[token_id] = {"status": "failed", "error": str(e)}
-            await client.disconnect()
+            try:
+                await client.disconnect()
+            except Exception:
+                pass
+            try:
+                client.session.close()
+            except Exception:
+                pass
             if session_path and os.path.exists(session_path):
-                os.remove(session_path)
+                try:
+                    os.remove(session_path)
+                except Exception:
+                    pass
             
     async def get_transient_client(self, phone: str) -> Optional[TelegramClient]:
         clean_phone = "".join(filter(str.isdigit, phone))
