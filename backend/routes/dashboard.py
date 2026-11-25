@@ -1,12 +1,19 @@
+import asyncio
 from fastapi import APIRouter, Depends, HTTPException
+from pydantic import BaseModel
 from sqlalchemy.orm import Session
 from sqlalchemy import func
 from datetime import datetime, timedelta
 
 from database import get_db, Lead, Message, DailyCounter, Account, User
 from auth_utils import get_current_user
+from telegram_client import client_manager
 
 router = APIRouter(prefix="/dashboard", tags=["dashboard"])
+
+
+class AccountActionRequest(BaseModel):
+    account_id: int
 
 @router.get("/summary")
 async def get_summary(db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
@@ -120,3 +127,21 @@ async def get_stats(account_id: int, db: Session = Depends(get_db), current_user
         "replied": replied_leads,
         "messages_sent_today": today_count.messages_sent if today_count else 0
     }
+
+
+@router.post("/scan")
+async def trigger_scan(req: AccountActionRequest, db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
+    account = db.query(Account).filter(Account.id == req.account_id, Account.user_id == current_user.id).first()
+    if not account:
+        raise HTTPException(status_code=404, detail="Account not found")
+    asyncio.create_task(client_manager.scan_groups(req.account_id, is_manual=True))
+    return {"success": True, "message": "Group scan initiated in background."}
+
+
+@router.post("/followup")
+async def trigger_followup(req: AccountActionRequest, db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
+    account = db.query(Account).filter(Account.id == req.account_id, Account.user_id == current_user.id).first()
+    if not account:
+        raise HTTPException(status_code=404, detail="Account not found")
+    asyncio.create_task(client_manager.send_outreach(req.account_id, count=5, is_manual=True))
+    return {"success": True, "message": "Follow-up outreach task deployed."}
