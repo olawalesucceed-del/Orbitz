@@ -166,9 +166,6 @@ class TelegramClientManager:
             return {"success": False, "error": str(e)}
 
     # --- Direct Login Methods (No DB Account ID needed yet) ---
-    
-    # Global dictionary to hold QR login statuses
-    qr_status: Dict[str, dict] = {}
 
     def cleanup_orphaned_qr_sessions(self, db):
         """Removes leftover qr_login_*.session files that are not registered in the accounts table."""
@@ -452,7 +449,9 @@ class TelegramClientManager:
             if not client:
                 return {"success": False, "error": "Could not initialize Telegram client"}
             result = await client.send_code_request(formatted_phone)
-            await client.disconnect()
+            # Keep the client alive in the cache — verify_login_code needs it next
+            clean_phone = "".join(filter(str.isdigit, phone))
+            self.clients[f"phone_{clean_phone}"] = client
             return {"success": True, "phone_code_hash": result.phone_code_hash}
         except Exception as e:
             return {"success": False, "error": str(e)}
@@ -648,9 +647,17 @@ class TelegramClientManager:
             sent = 0
             for lead in leads:
                 try:
-                    display_name = f"{lead.first_name or ''} {lead.last_name or ''}".strip() or lead.username
+                    display_name = f"{lead.first_name or ''} {lead.last_name or ''}".strip() or lead.username or str(lead.id)
                     msg_text = generate_outreach_message(display_name, templates, niche=niche)
-                    target = lead.username if lead.username and not lead.username.isdigit() else int(lead.username)
+                    # Safely resolve target: use username string if present, int ID if numeric/None
+                    if lead.username and not lead.username.isdigit():
+                        target = lead.username
+                    elif lead.username and lead.username.isdigit():
+                        target = int(lead.username)
+                    else:
+                        # No username — skip with a log rather than crashing
+                        self.log_action(db, account_id, "message", f"Skipped lead ID {lead.id}: no username or numeric ID available", success=False)
+                        continue
                     
                     await client.send_message(target, msg_text)
                     
@@ -682,7 +689,14 @@ class TelegramClientManager:
                         logger.info(f"Outreach delay: {delay}s")
                         await asyncio.sleep(delay)
                 except FloodWaitError as e:
-                    set_setting(db, account_id, "messaging_paused", "true")
+                    logger.warning(f"FloodWait during outreach: must wait {e.seconds}s. Auto-pausing and cooling down.")
+                    await self.broadcast({"type": "flood_wait", "account_id": account_id, "seconds": e.seconds})
+                    # Sleep the required cooldown, then auto-resume (don't pause permanently)
+                    await asyncio.sleep(e.seconds + random.randint(5, 15))
+                    # Only permanently pause if the flood wait is excessively long (>10 min)
+                    if e.seconds > 600:
+                        set_setting(db, account_id, "messaging_paused", "true")
+                        self.log_action(db, account_id, "safety", f"Messaging auto-paused: FloodWait {e.seconds}s exceeded safe threshold")
                     break
                 except Exception as e:
                     self.log_action(db, account_id, "message", f"Failed for @{lead.username}: {str(e)}", success=False)
@@ -700,55 +714,50 @@ class TelegramClientManager:
 
             self.log_action(db, account_id, "sync", "Started manual dialog synchronization")
             await self.broadcast({"type": "sync_started", "account_id": account_id, "message": "Analyzing Telegram chats..."})
-        finally:
-            db.close()
 
-        synced_count = 0
-        dialogs = await client.get_dialogs()
-        
-        # Filter for private users (not bots, not self)
-        private_chats = [d for d in dialogs if d.is_user and not d.entity.bot and not d.entity.is_self]
+            synced_count = 0
+            dialogs = await client.get_dialogs()
 
-        for dialog in private_chats:
-            user = dialog.entity
-            username = user.username or str(user.id)
-            
-            db = SessionLocal()
-            try:
-                # Check if lead already exists
-                existing = db.query(Lead).filter(Lead.account_id == account_id, Lead.username == username).first()
-                if existing:
+            # Filter for private users (not bots, not self)
+            private_chats = [d for d in dialogs if d.is_user and not d.entity.bot and not d.entity.is_self]
+
+            for dialog in private_chats:
+                user = dialog.entity
+                username = user.username or str(user.id)
+
+                try:
+                    # Check if lead already exists
+                    existing = db.query(Lead).filter(Lead.account_id == account_id, Lead.username == username).first()
+                    if existing:
+                        # Still sync recent messages for existing leads
+                        lead_id = existing.id
+                    else:
+                        # Create new lead from existing chat
+                        lead = Lead(
+                            account_id=account_id,
+                            username=username,
+                            first_name=user.first_name or "",
+                            last_name=user.last_name or "",
+                            group_source="Direct/Sync",
+                            score=50.0,  # Existing chats are high value by default
+                            status="Contacted",
+                            created_at=datetime.utcnow()
+                        )
+                        db.add(lead)
+                        await self.db_commit_retry(db)  # Commit to get lead ID for messages
+                        lead_id = lead.id
+                        synced_count += 1
+                except Exception as e:
+                    logger.error(f"Error checking/creating lead {username}: {e}")
                     continue
 
-                # Create new lead from existing chat
-                lead = Lead(
-                    account_id=account_id,
-                    username=username,
-                    first_name=user.first_name or "",
-                    last_name=user.last_name or "",
-                    group_source="Direct/Sync",
-                    score=50.0, # Existing chats are high value by default
-                    status="Contacted",
-                    created_at=datetime.utcnow()
-                )
-                db.add(lead)
-                await self.db_commit_retry(db) # Commit to get lead ID for messages
-                lead_id = lead.id
-                synced_count += 1
-            except Exception as e:
-                logger.error(f"Error checking/creating lead {username}: {e}")
-                continue
-            finally:
-                db.close()
-
-            # Sync recent messages (last 20)
-            try:
-                msgs = await client.get_messages(user, limit=20)
-                if msgs:
-                    db = SessionLocal()
-                    try:
+                # Sync recent messages (last 20)
+                try:
+                    msgs = await client.get_messages(user, limit=20)
+                    if msgs:
                         for m in msgs:
-                            if not m.text: continue
+                            if not m.text:
+                                continue
                             db.add(Message(
                                 account_id=account_id,
                                 lead_id=lead_id,
@@ -757,23 +766,19 @@ class TelegramClientManager:
                                 direction="sent" if m.out else "received",
                                 sent_at=m.date
                             ))
-                        db.commit()
-                    except Exception as e:
-                        logger.warning(f"Failed to save messages for {username} to DB: {e}")
-                    finally:
-                        db.close()
-            except Exception as e:
-                logger.warning(f"Failed to fetch messages for {username} from TG: {e}")
+                        try:
+                            await self.db_commit_retry(db)
+                        except Exception as e:
+                            logger.warning(f"Failed to save messages for {username} to DB: {e}")
+                except Exception as e:
+                    logger.warning(f"Failed to fetch messages for {username} from TG: {e}")
 
-        db = SessionLocal()
-        try:
             status_msg = f"Sync complete. Imported {synced_count} new leads." if synced_count > 0 else "Sync complete. Leads are up to date."
             self.log_action(db, account_id, "sync", status_msg)
             await self.broadcast({"type": "sync_complete", "account_id": account_id, "synced_count": synced_count, "message": status_msg})
+            return {"success": True, "synced_count": synced_count}
         finally:
             db.close()
-            
-        return {"success": True, "synced_count": synced_count}
 
     async def post_to_groups(self, account_id: int, message_text: str) -> dict:
         """Post text content to every joined group and supergroup across all folders."""
@@ -980,16 +985,59 @@ class TelegramClientManager:
             db.close()
 
     async def delayed_scan(self, account_id: int, group_id: int):
-        """Helper to scan a group after a short delay for 'humanity'."""
-        delay = random.randint(60, 180) # 1-3 minutes
+        """Helper to scan a single newly-joined group after a short 'humanity' delay."""
+        delay = random.randint(60, 180)  # 1-3 minutes
         await asyncio.sleep(delay)
-        
+
         db = SessionLocal()
         try:
+            client = await self.get_client(db, account_id)
+            if not client or not await client.is_user_authorized():
+                logger.warning(f"delayed_scan: client not ready for account {account_id}")
+                return
+
+            kw_setting = get_setting(db, account_id, "target_keywords", "")
+            custom_keywords = [k.strip() for k in kw_setting.split(",") if k.strip()] if kw_setting.strip() else None
+
             logger.info(f"Auto-scanning newly joined group {group_id} for account {account_id}")
-            # We use scan_groups but we need it to support single-group scan?
-            # For now, we just trigger a general scan which will include the new group
-            await self.scan_groups(account_id, is_manual=False)
+            new_leads = 0
+            try:
+                entity = await client.get_entity(group_id)
+                messages = await client.get_messages(entity, limit=200)
+                for msg in messages:
+                    if not msg.sender_id or not msg.text or not is_potential_lead(msg.text, custom_keywords):
+                        continue
+                    try:
+                        sender = getattr(msg, 'sender', None) or await client.get_entity(msg.sender_id)
+                        from telethon.tl.types import User as TLUser
+                        if not isinstance(sender, TLUser) or sender.bot:
+                            continue
+                        username = sender.username or str(sender.id)
+                        if db.query(Lead).filter(Lead.account_id == account_id, Lead.username == username).first():
+                            continue
+                        score, keywords = score_lead(
+                            message_text=msg.text, bio="",
+                            display_name=f"{sender.first_name or ''} {sender.last_name or ''}",
+                            custom_keywords=custom_keywords
+                        )
+                        if score > 5:
+                            lead = Lead(
+                                account_id=account_id, username=username,
+                                first_name=sender.first_name or "", last_name=sender.last_name or "",
+                                group_source=getattr(entity, 'title', str(group_id)),
+                                group_id=group_id, score=score, status="New",
+                                keywords_matched=json.dumps(keywords)
+                            )
+                            db.add(lead)
+                            await self.db_commit_retry(db)
+                            new_leads += 1
+                            await self.broadcast({"type": "new_lead", "account_id": account_id, "username": username, "score": score})
+                    except Exception:
+                        continue
+            except Exception as e:
+                logger.warning(f"delayed_scan failed for group {group_id}: {e}")
+
+            self.log_action(db, account_id, "scan", f"Post-join scan of group {group_id}: {new_leads} new leads found.")
         finally:
             db.close()
 

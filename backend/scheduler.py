@@ -10,8 +10,11 @@ from datetime import datetime
 logger = logging.getLogger(__name__)
 
 scheduler = AsyncIOScheduler()
-message_queue = asyncio.Queue()
+message_queue = None  # Initialized lazily inside the event loop
 scheduler_running = False
+
+# Track running outreach tasks per account to prevent duplicate concurrent runs
+_outreach_tasks: dict = {}
 
 
 async def reset_daily_counter():
@@ -106,12 +109,16 @@ async def auto_outreach_all_accounts():
             if not await client_manager.is_human_active_hour(db, acc.id):
                 continue
 
-            # Check daily limits to avoid bans
-            # (send_outreach handles this, but we can do a quick check here too)
-            
+            # Deduplication guard: skip if a previous outreach task is still running for this account
+            existing_task = _outreach_tasks.get(acc.id)
+            if existing_task and not existing_task.done():
+                logger.info(f"Skipping auto-outreach for {acc.session_name}: previous run still in progress.")
+                continue
+
             logger.info(f"Running auto-outreach for {acc.session_name}...")
             # Automatically message up to 5 best new leads per run
-            asyncio.create_task(client_manager.send_outreach(acc.id, count=5, is_manual=False))
+            task = asyncio.create_task(client_manager.send_outreach(acc.id, count=5, is_manual=False))
+            _outreach_tasks[acc.id] = task
             
             # Add large jitter between accounts
             await asyncio.sleep(60 * 10)
@@ -138,12 +145,15 @@ async def process_message_queue():
         except Exception as e:
             logger.error(f"Queue processor error: {e}")
 
-
 def start_scheduler():
     """Initialize and start the APScheduler."""
-    global scheduler_running
+    global scheduler_running, message_queue
     if scheduler_running:
         return
+
+    # Initialize the queue inside the running event loop (safe from async context in lifespan)
+    if message_queue is None:
+        message_queue = asyncio.Queue()
 
     # Reset counter check at midnight
     scheduler.add_job(

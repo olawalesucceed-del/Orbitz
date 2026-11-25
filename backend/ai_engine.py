@@ -56,6 +56,9 @@ def score_lead(message_text: str, bio: str = "", display_name: str = "", custom_
             if clean_kw and clean_kw in combined and clean_kw not in matched:
                 score += weight_per_keyword
                 matched.append(clean_kw)
+        # Apply the same multi-match bonus as the generic path for consistency
+        if len(matched) >= 3:
+            score += 10
     else:
         # Fallback to generic buying intent keywords
         for kw in KEYWORDS_HIGH:

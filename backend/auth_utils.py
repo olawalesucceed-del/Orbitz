@@ -9,7 +9,8 @@ from sqlalchemy.orm import Session
 from database import get_db, User
 
 # Secret key for JWT - should be in .env in production
-SECRET_KEY = os.getenv("SECRET_KEY", "iptv_scout_super_secret_key_12345")
+# Supports both JWT_SECRET (documented in .env.example) and SECRET_KEY for compatibility
+SECRET_KEY = os.getenv("JWT_SECRET") or os.getenv("SECRET_KEY", "iptv_scout_super_secret_key_12345")
 ALGORITHM = "HS256"
 ACCESS_TOKEN_EXPIRE_MINUTES = 60 * 24 * 7  # 1 week
 

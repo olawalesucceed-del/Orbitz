@@ -7,10 +7,9 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
-from fastapi.responses import FileResponse
 import os
 
-from database import create_tables, SessionLocal, init_default_settings
+from database import create_tables, SessionLocal, init_default_settings, Account
 from scheduler import start_scheduler, stop_scheduler
 from routes import auth, dashboard, settings
 import telegram_client as tc
@@ -44,6 +43,10 @@ async def lifespan(app: FastAPI):
     cleanup_db = SessionLocal()
     try:
         tc.client_manager.cleanup_orphaned_qr_sessions(cleanup_db)
+        # Ensure all existing accounts have their default settings rows
+        existing_accounts = cleanup_db.query(Account).all()
+        for acc in existing_accounts:
+            init_default_settings(cleanup_db, acc.id)
     finally:
         cleanup_db.close()
 

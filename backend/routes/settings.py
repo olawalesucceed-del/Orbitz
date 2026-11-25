@@ -52,8 +52,12 @@ async def resume_account(account_id: int, db: Session = Depends(get_db), current
     set_setting(db, account_id, "messaging_paused", "false")
     return {"paused": False}
 
+class TogglePauseRequest(BaseModel):
+    account_id: int
+
 @router.post("/toggle-pause")
-async def toggle_pause(account_id: int, db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
+async def toggle_pause(req: TogglePauseRequest, db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
+    account_id = req.account_id
     account = db.query(Account).filter(Account.id == account_id, Account.user_id == current_user.id).first()
     if not account:
         raise HTTPException(status_code=404, detail="Account not found")

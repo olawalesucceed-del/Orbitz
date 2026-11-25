@@ -118,8 +118,12 @@ function navigate(page) {
 // ─── WebSocket ──────────────────────────────────────────────────────────────
 function connectWS() {
   if (ws && ws.readyState === WebSocket.OPEN) return;
-  const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-  ws = new WebSocket(`${protocol}//${window.location.host}/ws`);
+  // Derive WS URL from the same API base so it works in all environments
+  // (file://, localhost, and production where frontend & backend are on different hosts)
+  const wsBase = API
+    ? API.replace(/^https:\/\//, 'wss://').replace(/^http:\/\//, 'ws://')
+    : (window.location.protocol === 'https:' ? 'wss:' : 'ws:') + '//' + window.location.host;
+  ws = new WebSocket(`${wsBase}/ws`);
 
   ws.onopen = () => {
     document.getElementById('ws-indicator').style.opacity = '1';
