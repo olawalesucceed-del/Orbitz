@@ -349,14 +349,14 @@ async function startQrFlow() {
                 return;
             }
 
-            // MASSIVE 286px QR Code with Medium error correction for effortless camera detection
+            // Adjusted QR Code size for a balanced display
             new QRCode(container, {
                 text: res.url,
-                width: 286,
-                height: 286,
+                width: 256,
+                height: 256,
                 colorDark: "#000000",
                 colorLight: "#ffffff",
-                correctLevel: QRCode.CorrectLevel.M
+                correctLevel: QRCode.CorrectLevel.H
             });
             currentQrToken = res.token_id;
             if (loader) loader.style.display = 'inline-flex';
