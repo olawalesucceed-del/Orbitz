@@ -266,7 +266,7 @@ function showAuth() {
     overlay.style.display = 'flex';
     document.getElementById('auth-phone-form').style.display = 'none';
     document.getElementById('auth-code-form').style.display = 'none';
-    document.getElementById('auth-qr-section').style.display = 'block';
+    document.getElementById('auth-qr-section').style.display = 'flex';
 
     const hb = document.getElementById('hamburger');
     if (hb) hb.style.display = 'none';
@@ -348,7 +348,7 @@ window.logout = function logout() {
 
 // ─── Dual Auth Tabs ─────────────────────────────────────────────────────────
 document.getElementById('tab-qr')?.addEventListener('click', () => {
-    document.getElementById('auth-qr-section').style.display = 'block';
+    document.getElementById('auth-qr-section').style.display = 'flex';
     document.getElementById('auth-phone-form').style.display = 'none';
     document.getElementById('auth-code-form').style.display = 'none';
     
