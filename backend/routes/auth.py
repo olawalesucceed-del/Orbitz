@@ -138,6 +138,83 @@ async def qr_start():
         raise HTTPException(status_code=400, detail=result.get("error", "Failed to start QR flow"))
     return result
 
+async def _finalize_telegram_login(db: Session, clean_phone: str, phone_val: str, session_name: str) -> dict:
+    """Upserts User + Account, cleans up superseded session files, adopts the Telegram client, and issues a JWT."""
+    import asyncio
+    import logging
+    import secrets
+
+    username = clean_phone
+    user = db.query(User).filter(User.username == username).first()
+    if not user:
+        random_pass = secrets.token_urlsafe(32)
+        user = User(
+            username=username,
+            hashed_password=get_password_hash(random_pass)
+        )
+        db.add(user)
+        db.commit()
+        db.refresh(user)
+
+    account = db.query(Account).filter(
+        (Account.phone == phone_val) | (Account.session_name == session_name)
+    ).first()
+
+    old_session = None
+    if not account:
+        account = Account(
+            session_name=session_name,
+            phone=phone_val,
+            user_id=user.id
+        )
+        db.add(account)
+        db.commit()
+        db.refresh(account)
+        init_default_settings(db, account.id)
+    else:
+        if account.session_name and account.session_name != session_name:
+            old_session = account.session_name
+        account.session_name = session_name
+        account.user_id = user.id
+        account.phone = phone_val
+        db.commit()
+        db.refresh(account)
+
+    if old_session:
+        await client_manager.disconnect_client(account.id)
+        try:
+            dirname = "/app/data" if os.path.exists("/app/data") else os.path.dirname(os.path.dirname(__file__))
+            old_path = os.path.join(dirname, f"{old_session}.session")
+            if os.path.exists(old_path):
+                os.remove(old_path)
+        except Exception as e:
+            logging.getLogger(__name__).warning(f"Failed to remove old session {old_session}: {e}")
+
+    await client_manager.adopt_client(account.id, clean_phone)
+
+    if account.id not in client_manager.monitoring_tasks or client_manager.monitoring_tasks[account.id].done():
+        client_manager.monitoring_tasks[account.id] = asyncio.create_task(
+            client_manager.start_reply_listener(account.id)
+        )
+
+    async def _initial_startup(account_id: int):
+        log = logging.getLogger(__name__)
+        try:
+            await client_manager.sync_dialogs(account_id)
+        except Exception as e:
+            log.warning(f"Initial sync failed for account {account_id}: {e}")
+
+    asyncio.create_task(_initial_startup(account.id))
+
+    access_token = create_access_token(data={"sub": user.username})
+    return {
+        "access_token": access_token,
+        "token_type": "bearer",
+        "account_id": account.id,
+        "phone": account.phone
+    }
+
+
 @router.get("/qr/status/{token_id}")
 async def qr_status(token_id: str, db: Session = Depends(get_db)):
     status_data = client_manager.qr_status.get(token_id)
@@ -154,76 +231,14 @@ async def qr_status(token_id: str, db: Session = Depends(get_db)):
         return {"status": status_data["status"], "error": status_data.get("error", "QR Login Failed")}
         
     if status_data["status"] == "success":
-        # Auto-provision logic, exactly like verify-login
-        from auth_utils import get_password_hash, create_access_token
-        import secrets
-        
-        clean_phone = status_data["clean_phone"]
-        username = clean_phone
-        user = db.query(User).filter(User.username == username).first()
-        
-        if not user:
-            random_pass = secrets.token_urlsafe(32)
-            user = User(
-                username=username,
-                hashed_password=get_password_hash(random_pass)
-            )
-            db.add(user)
-            db.commit()
-            db.refresh(user)
-            
-        session_name = status_data["session_name"]
-        account = db.query(Account).filter(
-            (Account.phone == status_data["phone"]) | (Account.session_name == session_name)
-        ).first()
-        
-        if not account:
-            account = Account(
-                session_name=session_name,
-                phone=status_data["phone"],
-                user_id=user.id
-            )
-            db.add(account)
-            db.commit()
-            db.refresh(account)
-            init_default_settings(db, account.id)
-        else:
-            account.session_name = session_name
-            account.user_id = user.id
-            account.phone = status_data["phone"]
-            db.commit()
-            db.refresh(account)
-            
-        import asyncio
-        await client_manager.adopt_client(account.id, clean_phone)
-
-        if account.id not in client_manager.monitoring_tasks or client_manager.monitoring_tasks[account.id].done():
-            client_manager.monitoring_tasks[account.id] = asyncio.create_task(
-                client_manager.start_reply_listener(account.id)
-            )
-
-        async def _initial_startup(account_id: int):
-            import logging
-            log = logging.getLogger(__name__)
-            try:
-                await client_manager.sync_dialogs(account_id)
-            except Exception as e:
-                log.warning(f"Initial sync failed for account {account_id}: {e}")
-
-        asyncio.create_task(_initial_startup(account.id))
-                
-        access_token = create_access_token(data={"sub": user.username})
-        
-        # Clean up the token from memory
+        auth_payload = await _finalize_telegram_login(
+            db,
+            clean_phone=status_data["clean_phone"],
+            phone_val=status_data["phone"],
+            session_name=status_data["session_name"]
+        )
         del client_manager.qr_status[token_id]
-        
-        return {
-            "status": "success",
-            "access_token": access_token, 
-            "token_type": "bearer",
-            "account_id": account.id,
-            "phone": account.phone
-        }
+        return {"status": "success", **auth_payload}
 
 @router.post("/qr/2fa")
 async def qr_submit_2fa(req: QR2FARequest, db: Session = Depends(get_db)):
@@ -244,72 +259,15 @@ async def qr_submit_2fa(req: QR2FARequest, db: Session = Depends(get_db)):
         # Remove from pending, store under phone key
         client_manager.clients.pop(f"qr_pending_{req.token_id}", None)
         client_manager.clients[f"phone_{clean_phone}"] = client
-        
-        from auth_utils import get_password_hash, create_access_token
-        import secrets
-        
-        username = clean_phone
-        user = db.query(User).filter(User.username == username).first()
-        if not user:
-            random_pass = secrets.token_urlsafe(32)
-            user = User(
-                username=username,
-                hashed_password=get_password_hash(random_pass)
-            )
-            db.add(user)
-            db.commit()
-            db.refresh(user)
-            
-        account = db.query(Account).filter(
-            (Account.phone == str(phone)) | (Account.session_name == session_name)
-        ).first()
-        
-        if not account:
-            account = Account(
-                session_name=session_name,
-                phone=str(phone),
-                user_id=user.id
-            )
-            db.add(account)
-            db.commit()
-            db.refresh(account)
-            init_default_settings(db, account.id)
-        else:
-            account.session_name = session_name
-            account.user_id = user.id
-            account.phone = str(phone)
-            db.commit()
-            db.refresh(account)
-            
-        import asyncio
-        await client_manager.adopt_client(account.id, clean_phone)
-        
-        if account.id not in client_manager.monitoring_tasks or client_manager.monitoring_tasks[account.id].done():
-            client_manager.monitoring_tasks[account.id] = asyncio.create_task(
-                client_manager.start_reply_listener(account.id)
-            )
 
-        async def _initial_startup(account_id: int):
-            import logging
-            log = logging.getLogger(__name__)
-            try:
-                await client_manager.sync_dialogs(account_id)
-            except Exception as e:
-                log.warning(f"Initial sync failed for account {account_id}: {e}")
-
-        asyncio.create_task(_initial_startup(account.id))
-        
-        access_token = create_access_token(data={"sub": user.username})
-        if req.token_id in client_manager.qr_status:
-            del client_manager.qr_status[req.token_id]
-            
-        return {
-            "status": "success",
-            "access_token": access_token,
-            "token_type": "bearer",
-            "account_id": account.id,
-            "phone": account.phone
-        }
+        auth_payload = await _finalize_telegram_login(
+            db,
+            clean_phone=clean_phone,
+            phone_val=str(phone),
+            session_name=session_name
+        )
+        client_manager.qr_status.pop(req.token_id, None)
+        return {"status": "success", **auth_payload}
     except Exception as e:
         raise HTTPException(status_code=400, detail=str(e))
 
@@ -330,73 +288,15 @@ async def verify_login(req: DirectVerifyRequest, db: Session = Depends(get_db)):
     if not result.get("success"):
         raise HTTPException(status_code=400, detail=result.get("error", "Verification failed"))
 
-    from auth_utils import get_password_hash, create_access_token
-    import secrets
-
     clean_phone = "".join(filter(str.isdigit, req.phone))
-
-    username = clean_phone
-    user = db.query(User).filter(User.username == username).first()
-
-    if not user:
-        random_pass = secrets.token_urlsafe(32)
-        user = User(
-            username=username,
-            hashed_password=get_password_hash(random_pass)
-        )
-        db.add(user)
-        db.commit()
-        db.refresh(user)
-
     session_name = result.get("session_name")
     phone_val = result.get("phone", req.phone)
-    account = db.query(Account).filter(
-        (Account.phone == phone_val) | (Account.session_name == session_name)
-    ).first()
-
-    if not account:
-        account = Account(
-            session_name=session_name,
-            phone=phone_val,
-            user_id=user.id
-        )
-        db.add(account)
-        db.commit()
-        db.refresh(account)
-        init_default_settings(db, account.id)
-    else:
-        account.session_name = session_name
-        account.user_id = user.id
-        account.phone = phone_val
-        db.commit()
-        db.refresh(account)
-
-    import asyncio
-    await client_manager.adopt_client(account.id, clean_phone)
-
-    if account.id not in client_manager.monitoring_tasks or client_manager.monitoring_tasks[account.id].done():
-        client_manager.monitoring_tasks[account.id] = asyncio.create_task(
-            client_manager.start_reply_listener(account.id)
-        )
-
-    async def _initial_startup(account_id: int):
-        import logging
-        log = logging.getLogger(__name__)
-        try:
-            await client_manager.sync_dialogs(account_id)
-        except Exception as e:
-            log.warning(f"Initial sync failed for account {account_id}: {e}")
-
-    asyncio.create_task(_initial_startup(account.id))
-
-    access_token = create_access_token(data={"sub": user.username})
-
-    return {
-        "access_token": access_token,
-        "token_type": "bearer",
-        "account_id": account.id,
-        "phone": account.phone
-    }
+    return await _finalize_telegram_login(
+        db,
+        clean_phone=clean_phone,
+        phone_val=phone_val,
+        session_name=session_name
+    )
 
 @router.get("/status/{account_id}")
 async def get_status(account_id: int, db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):

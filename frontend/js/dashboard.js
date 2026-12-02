@@ -149,16 +149,24 @@ window.renderDashboard = function(container) {
 
   document.getElementById('btn-pause')?.addEventListener('click', async () => {
     const accId = getActiveAccountId();
-    if (!accId) return;
-    await apiFetch(`/settings/pause/${accId}`, { method: 'POST' });
-    showToast('⏸ Outbound messaging paused.', 'warning');
+    if (!accId) { showToast('No active account linked. Go to Settings.', 'warning'); return; }
+    const r = await apiFetch(`/settings/pause/${accId}`, { method: 'POST' });
+    if (r && r.paused === true) {
+      showToast('⏸ Outbound messaging paused.', 'warning');
+    } else {
+      showToast(r?.detail || r?.error || 'Failed to pause outbound messaging.', 'error');
+    }
   });
 
   document.getElementById('btn-resume')?.addEventListener('click', async () => {
     const accId = getActiveAccountId();
-    if (!accId) return;
-    await apiFetch(`/settings/resume/${accId}`, { method: 'POST' });
-    showToast('▶ Outbound messaging resumed.', 'success');
+    if (!accId) { showToast('No active account linked. Go to Settings.', 'warning'); return; }
+    const r = await apiFetch(`/settings/resume/${accId}`, { method: 'POST' });
+    if (r && r.paused === false) {
+      showToast('▶ Outbound messaging resumed.', 'success');
+    } else {
+      showToast(r?.detail || r?.error || 'Failed to resume outbound messaging.', 'error');
+    }
   });
 };
 
@@ -167,7 +175,7 @@ async function loadAccountPill() {
   if (!container) return;
 
   const accounts = await apiFetch('/auth/accounts');
-  if (!accounts || accounts.length === 0) {
+  if (!Array.isArray(accounts) || accounts.length === 0) {
     container.innerHTML = `
       <div style="display:flex;align-items:center;gap:8px;padding:6px 12px;background:#fef2f2;border:1px solid #fecaca;border-radius:10px;">
         <span style="font-size:12px;font-weight:700;color:#dc2626;">No Telegram Sessions</span>
@@ -177,12 +185,8 @@ async function loadAccountPill() {
   }
 
   let accountId = getActiveAccountId();
-  if (!accountId) {
-    accountId = accounts[0].id;
-    localStorage.setItem('last_active_account', accountId);
-  }
-
   const acc = accounts.find(a => a.id === accountId) || accounts[0];
+  localStorage.setItem('last_active_account', acc.id);
   const initial = (acc.session_name || acc.phone || 'A')[0].toUpperCase();
 
   container.innerHTML = `
@@ -207,7 +211,7 @@ async function loadDashboardStats() {
   const stats = [
     { title: 'Audience Captured', value: data.total_leads ?? 0, badge: 'LEADS', color: '#2563eb', bg: '#eff6ff' },
     { title: 'Transmissions Today', value: data.messages_sent_today ?? 0, badge: 'OUTBOUND', color: '#7c3aed', bg: '#f5f3ff' },
-    { title: 'Inbound Responses', value: data.replies_today ?? 0, badge: 'REPLIES', color: '#d97706', bg: '#fffbeb' },
+    { title: 'Inbound Responses', value: data.replied ?? data.replies_today ?? 0, badge: 'REPLIES', color: '#d97706', bg: '#fffbeb' },
     { title: 'Active Telegram Links', value: data.accounts_count ?? 0, badge: 'NODES', color: '#16a34a', bg: '#f0fdf4' },
   ];
 

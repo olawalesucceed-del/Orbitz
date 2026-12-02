@@ -206,10 +206,33 @@ window.renderSettings = function(container) {
     document.getElementById('max-msgs-val').textContent = e.target.value;
   });
 
-  document.getElementById('auto-outreach-toggle').addEventListener('change', (e) => {
+  document.getElementById('auto-outreach-toggle').addEventListener('change', async (e) => {
+    const accId = document.getElementById('settings-account-list').value;
     const label = document.getElementById('auto-outreach-label');
-    label.textContent = e.target.checked ? 'ON' : 'OFF';
-    label.style.color = e.target.checked ? '#10b981' : '#64748b';
+    const enabled = e.target.checked;
+    if (!accId) {
+      e.target.checked = !enabled;
+      showToast('Select an account first.', 'warning');
+      return;
+    }
+    label.textContent = enabled ? 'ON' : 'OFF';
+    label.style.color = enabled ? '#10b981' : '#64748b';
+    const r = await apiFetch('/settings/update', {
+      method: 'POST',
+      body: JSON.stringify({
+        account_id: parseInt(accId),
+        key: 'auto_outreach_enabled',
+        value: enabled ? 'true' : 'false'
+      })
+    });
+    if (r && r.success) {
+      showToast(`🤖 Automated outreach turned ${enabled ? 'ON' : 'OFF'}.`, 'success');
+    } else {
+      e.target.checked = !enabled;
+      label.textContent = !enabled ? 'ON' : 'OFF';
+      label.style.color = !enabled ? '#10b981' : '#64748b';
+      showToast(r?.detail || r?.error || 'Failed to update auto-outreach setting.', 'error');
+    }
   });
 
   document.getElementById('auto-post-toggle')?.addEventListener('change', (e) => {
@@ -290,23 +313,27 @@ window.renderSettings = function(container) {
     })});
     showToast(r.success ? '✅ Templates saved!' : 'Failed to save templates.', r.success ? 'success' : 'error');
   });
-
-  document.getElementById('settings-logout-btn')?.addEventListener('click', () => {
-    logout();
-  });
 };
 
 async function loadSettingsAccountsList() {
   const list = document.getElementById('settings-account-list');
   if (!list) return;
   const accounts = await apiFetch('/auth/accounts');
-  if (!accounts || accounts.length === 0) {
+  if (!Array.isArray(accounts) || accounts.length === 0) {
     list.innerHTML = '<option value="">No accounts connected</option>';
     return;
   }
-  list.innerHTML = accounts.map(a => `<option value="${a.id}">${a.session_name} (${a.phone || 'Active'})</option>`).join('');
-  loadSettings(accounts[0].id);
-  list.addEventListener('change', (e) => { if (e.target.value) loadSettings(e.target.value); });
+  const savedId = parseInt(localStorage.getItem('last_active_account'));
+  const activeAcc = accounts.find(a => a.id === savedId) || accounts[0];
+  localStorage.setItem('last_active_account', activeAcc.id);
+  list.innerHTML = accounts.map(a => `<option value="${a.id}" ${a.id === activeAcc.id ? 'selected' : ''}>${escapeHtml(a.session_name)} (${escapeHtml(a.phone || 'Active')})</option>`).join('');
+  loadSettings(activeAcc.id);
+  list.addEventListener('change', (e) => {
+    if (e.target.value) {
+      localStorage.setItem('last_active_account', e.target.value);
+      loadSettings(e.target.value);
+    }
+  });
 }
 
 async function loadSettings(accountId) {

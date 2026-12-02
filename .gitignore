@@ -12,6 +12,8 @@ backend/.env
 
 # Database
 backend/*.db
+backend/*.db-shm
+backend/*.db-wal
 
 # Media & avatar caches
 frontend/cache/

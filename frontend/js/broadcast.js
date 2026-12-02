@@ -75,12 +75,14 @@ window.renderBroadcast = function(container) {
       btnSend.disabled = true;
       return;
     }
+    const savedId = parseInt(localStorage.getItem('last_active_account'));
+    const activeAcc = accounts.find(a => a.id === savedId) || accounts[0];
+    activeAccountId = activeAcc.id;
+    localStorage.setItem('last_active_account', activeAccountId);
     picker.innerHTML = `
       <select id="broadcast-acc-select" style="padding:9px 14px;border-radius:10px;border:1.5px solid #e2e8f0;font-size:14px;font-weight:600;background:#fff;min-width:200px;">
-        ${accounts.map(a => `<option value="${a.id}">${a.session_name} (${a.phone || 'Active'})</option>`).join('')}
+        ${accounts.map(a => `<option value="${a.id}" ${a.id === activeAccountId ? 'selected' : ''}>${escapeHtml(a.session_name)} (${escapeHtml(a.phone || 'Active')})</option>`).join('')}
       </select>`;
-    activeAccountId = accounts[0].id;
-    localStorage.setItem('last_active_account', activeAccountId);
     picker.querySelector('select').addEventListener('change', (e) => {
       activeAccountId = parseInt(e.target.value);
       localStorage.setItem('last_active_account', activeAccountId);

@@ -28,8 +28,34 @@ class TelegramClientManager:
         self.broadcast_callback = None
         self.monitoring_tasks: Dict[int, asyncio.Task] = {}
         self.qr_status: Dict[str, dict] = {}
-        self._prewarmed_qr = None
+        self._prewarmed_pool: List[dict] = []
         self._prewarming_lock = asyncio.Lock()
+        self._bg_tasks: set = set()
+
+    def _spawn_task(self, coro) -> asyncio.Task:
+        """Create a background task and retain a strong reference until completion."""
+        task = asyncio.create_task(coro)
+        self._bg_tasks.add(task)
+        task.add_done_callback(self._bg_tasks.discard)
+        return task
+
+    async def _safe_cleanup_client(self, client, session_path: Optional[str] = None):
+        """Safely disconnect a TelegramClient, close its SQLite session, and optionally delete the session file."""
+        if client:
+            try:
+                await client.disconnect()
+            except Exception:
+                pass
+            try:
+                if getattr(client, "session", None):
+                    client.session.close()
+            except Exception:
+                pass
+        if session_path and os.path.exists(session_path):
+            try:
+                os.remove(session_path)
+            except Exception:
+                pass
 
     async def db_commit_retry(self, db, max_retries: int = 5, delay: float = 0.5):
         """Helper to commit to DB with retries for SQLite locking."""
@@ -118,7 +144,15 @@ class TelegramClientManager:
     async def disconnect_client(self, account_id: int):
         if account_id in self.clients:
             client = self.clients.pop(account_id)
-            await client.disconnect()
+            try:
+                await client.disconnect()
+            except Exception:
+                pass
+            try:
+                if getattr(client, "session", None):
+                    client.session.close()
+            except Exception:
+                pass
         if account_id in self.monitoring_tasks:
             task = self.monitoring_tasks.pop(account_id)
             task.cancel()
@@ -171,15 +205,14 @@ class TelegramClientManager:
         """Removes leftover qr_login_*.session files that are not registered in the accounts table."""
         try:
             active_sessions = set(r[0] for r in db.query(Account.session_name).all() if r[0])
+            prewarmed_sessions = {item.get("session_name") for item in self._prewarmed_pool}
             dirname = "/app/data" if os.path.exists("/app/data") else os.path.dirname(__file__)
             if not os.path.exists(dirname):
                 return
             for fname in os.listdir(dirname):
                 if fname.startswith("qr_login_") and fname.endswith(".session"):
                     sess_name = fname[:-8]
-                    if sess_name not in active_sessions:
-                        if self._prewarmed_qr and self._prewarmed_qr.get("session_name") == sess_name:
-                            continue
+                    if sess_name not in active_sessions and sess_name not in prewarmed_sessions:
                         full_p = os.path.join(dirname, fname)
                         try:
                             os.remove(full_p)
@@ -188,142 +221,101 @@ class TelegramClientManager:
         except Exception as e:
             logger.warning(f"Error during orphaned QR session cleanup: {e}")
 
-    async def prewarm_qr(self):
-        """Pre-connects a client in advance so /auth/qr/start is instant."""
+    async def prewarm_qr(self, target_count: int = 2):
+        """Maintains a pool of pre-connected clients with ready QR tokens so /auth/qr/start is instant."""
         import time, uuid
         async with self._prewarming_lock:
-            if self._prewarmed_qr:
-                client = self._prewarmed_qr.get("client")
-                if client and client.is_connected():
-                    return
-                # If disconnected or dead, clean up previous
-                try:
-                    await client.disconnect()
-                except Exception:
-                    pass
-                try:
-                    client.session.close()
-                except Exception:
-                    pass
-                sess_path = self._prewarmed_qr.get("session_path")
-                if sess_path and os.path.exists(sess_path):
-                    try:
-                        os.remove(sess_path)
-                    except Exception:
-                        pass
-                self._prewarmed_qr = None
-            
-            token_id = str(uuid.uuid4())
             api_id = int(os.getenv("TELEGRAM_API_ID", 0))
             api_hash = os.getenv("TELEGRAM_API_HASH")
             if not api_id or not api_hash:
+                logger.warning("Skipping QR prewarm: TELEGRAM_API_ID or TELEGRAM_API_HASH is not configured.")
                 return
-            
-            session_name = f"qr_login_{token_id[:8]}"
-            dirname = "/app/data" if os.path.exists("/app/data") else os.path.dirname(__file__)
-            session_path = os.path.join(dirname, f"{session_name}.session")
-            client = TelegramClient(session_path, api_id, api_hash)
-            
-            try:
-                await client.connect()
-                self._prewarmed_qr = {
-                    "token_id": token_id,
-                    "session_name": session_name,
-                    "session_path": session_path,
-                    "client": client
-                }
-                logger.info(f"Pre-warmed QR connection ready: {token_id}")
-            except Exception as e:
-                logger.error(f"Failed to prewarm QR connection: {e}")
+
+            # Prune disconnected clients from pool
+            healthy_pool = []
+            for item in self._prewarmed_pool:
+                c = item.get("client")
+                if c and c.is_connected():
+                    healthy_pool.append(item)
+                else:
+                    await self._safe_cleanup_client(c, item.get("session_path"))
+            self._prewarmed_pool = healthy_pool
+
+            while len(self._prewarmed_pool) < target_count:
+                token_id = str(uuid.uuid4())
+                session_name = f"qr_login_{token_id[:8]}"
+                dirname = "/app/data" if os.path.exists("/app/data") else os.path.dirname(__file__)
+                session_path = os.path.join(dirname, f"{session_name}.session")
+                client = TelegramClient(session_path, api_id, api_hash)
+
                 try:
-                    await client.disconnect()
-                except Exception:
-                    pass
-                try:
-                    client.session.close()
-                except Exception:
-                    pass
-                if os.path.exists(session_path):
-                    try:
-                        os.remove(session_path)
-                    except Exception:
-                        pass
+                    await client.connect()
+                    qr = await client.qr_login()
+                    self._prewarmed_pool.append({
+                        "token_id": token_id,
+                        "session_name": session_name,
+                        "session_path": session_path,
+                        "client": client,
+                        "qr": qr,
+                        "qr_created_at": time.time()
+                    })
+                    logger.info(f"Pre-warmed QR client ready ({len(self._prewarmed_pool)}/{target_count}): {token_id}")
+                except Exception as e:
+                    logger.error(f"Failed to prewarm QR connection: {e}")
+                    await self._safe_cleanup_client(client, session_path)
+                    break
 
     async def request_qr_login(self) -> dict:
         """Starts a QR login flow and returns the tracking token and URL."""
-        import uuid
-        candidate = self._prewarmed_qr
-        self._prewarmed_qr = None
-            
-        if candidate:
+        import time, uuid
+        while self._prewarmed_pool:
+            candidate = self._prewarmed_pool.pop(0)
             token_id = candidate["token_id"]
             session_name = candidate["session_name"]
             client = candidate["client"]
             session_path = candidate["session_path"]
-            
+            qr = candidate.get("qr")
+
             try:
                 if not client.is_connected():
                     await client.connect()
-                qr = await client.qr_login()
+                qr_age = time.time() - candidate.get("qr_created_at", 0)
+                if qr is None:
+                    qr = await client.qr_login()
+                elif qr_age >= 15:
+                    # Re-mint a fresh 30s token over the already-open socket
+                    await qr.recreate()
                 self.qr_status[token_id] = {"status": "pending", "session_name": session_name, "session_path": session_path}
-                asyncio.create_task(self._wait_for_qr(client, qr, token_id, session_name, session_path))
-                asyncio.create_task(self.prewarm_qr())
+                self._spawn_task(self._wait_for_qr(client, qr, token_id, session_name, session_path))
+                self._spawn_task(self.prewarm_qr())
                 return {"success": True, "token_id": token_id, "url": qr.url}
             except Exception as e:
-                logger.error(f"Failed to fetch QR on prewarmed client: {e}")
-                try:
-                    await client.disconnect()
-                except Exception:
-                    pass
-                try:
-                    client.session.close()
-                except Exception:
-                    pass
-                if os.path.exists(session_path):
-                    try:
-                        os.remove(session_path)
-                    except Exception:
-                        pass
-                # Fallthrough to standard generation if prewarmed fails
+                logger.error(f"Failed to use prewarmed QR client: {e}")
+                await self._safe_cleanup_client(client, session_path)
 
-        # Fallback if no prewarmed client is ready
+        # Fallback if pool was empty (e.g., immediate request during startup)
         token_id = str(uuid.uuid4())
-        
         api_id = int(os.getenv("TELEGRAM_API_ID", 0))
         api_hash = os.getenv("TELEGRAM_API_HASH")
         if not api_id or not api_hash:
-            return {"success": False, "error": "Missing global API ID or Hash"}
-            
+            return {"success": False, "error": "Missing global TELEGRAM_API_ID or TELEGRAM_API_HASH on server"}
+
         session_name = f"qr_login_{token_id[:8]}"
         dirname = "/app/data" if os.path.exists("/app/data") else os.path.dirname(__file__)
         session_path = os.path.join(dirname, f"{session_name}.session")
         client = TelegramClient(session_path, api_id, api_hash)
-        
+
         try:
             await client.connect()
             qr = await client.qr_login()
-            
             self.qr_status[token_id] = {"status": "pending", "session_name": session_name, "session_path": session_path}
-            asyncio.create_task(self._wait_for_qr(client, qr, token_id, session_name, session_path))
-            asyncio.create_task(self.prewarm_qr())
+            self._spawn_task(self._wait_for_qr(client, qr, token_id, session_name, session_path))
+            self._spawn_task(self.prewarm_qr())
             return {"success": True, "token_id": token_id, "url": qr.url}
         except Exception as e:
             logger.error(f"Failed to start QR login: {e}")
-            try:
-                await client.disconnect()
-            except Exception:
-                pass
-            try:
-                client.session.close()
-            except Exception:
-                pass
-            if os.path.exists(session_path):
-                try:
-                    os.remove(session_path)
-                except Exception:
-                    pass
+            await self._safe_cleanup_client(client, session_path)
             return {"success": False, "error": str(e)}
-
 
     async def _wait_for_qr(self, client, qr, token_id: str, session_name: str, session_path: str = None):
         """Background task that waits for the user to scan the QR code."""
@@ -333,10 +325,10 @@ class TelegramClientManager:
             me = await client.get_me()
             phone = me.phone or f"qr_{me.id}"
             clean_phone = "".join(filter(str.isdigit, str(phone))) or str(me.id)
-            
+
             # Keep client alive in the transient cache for adopt_client()
             self.clients[f"phone_{clean_phone}"] = client
-            
+
             self.qr_status[token_id] = {
                 "status": "success",
                 "phone": str(phone),
@@ -356,35 +348,11 @@ class TelegramClientManager:
             }
         except asyncio.TimeoutError:
             self.qr_status[token_id] = {"status": "timeout"}
-            try:
-                await client.disconnect()
-            except Exception:
-                pass
-            try:
-                client.session.close()
-            except Exception:
-                pass
-            if session_path and os.path.exists(session_path):
-                try:
-                    os.remove(session_path)
-                except Exception:
-                    pass
+            await self._safe_cleanup_client(client, session_path)
         except Exception as e:
             logger.error(f"QR login wait failed: {e}")
             self.qr_status[token_id] = {"status": "failed", "error": str(e)}
-            try:
-                await client.disconnect()
-            except Exception:
-                pass
-            try:
-                client.session.close()
-            except Exception:
-                pass
-            if session_path and os.path.exists(session_path):
-                try:
-                    os.remove(session_path)
-                except Exception:
-                    pass
+            await self._safe_cleanup_client(client, session_path)
             
     async def get_transient_client(self, phone: str) -> Optional[TelegramClient]:
         clean_phone = "".join(filter(str.isdigit, phone))
@@ -427,6 +395,9 @@ class TelegramClientManager:
         phone_key = f"phone_{clean_phone}"
         client = self.clients.pop(phone_key, None)
         if client and client.is_connected():
+            old_client = self.clients.get(account_id)
+            if old_client and old_client is not client:
+                await self._safe_cleanup_client(old_client)
             self.clients[account_id] = client
             logger.info(f"Adopted Telegram client for account {account_id}")
         else:
@@ -512,7 +483,7 @@ class TelegramClientManager:
             custom_keywords = [k.strip() for k in kw_setting.split(",") if k.strip()] if kw_setting.strip() else None
             niche = get_setting(db, account_id, "target_niche", "IPTV")
 
-            if not await self.is_human_active_hour(db, account_id):
+            if not is_manual and not await self.is_human_active_hour(db, account_id):
                 self.log_action(db, account_id, "safety", "Scan skipped: Outside of active working hours")
                 return {"success": False, "error": "Outside of active working hours."}
 
@@ -623,7 +594,7 @@ class TelegramClientManager:
             self.log_action(db, account_id, "message", f"Started {trigger_type} outreach (Target: {count})")
 
             max_per_day = int(get_setting(db, account_id, "max_messages_per_day", "30"))
-            today = date.today().isoformat()
+            today = datetime.utcnow().strftime("%Y-%m-%d")
             counter = db.query(DailyCounter).filter(DailyCounter.account_id == account_id, DailyCounter.date == today).first()
             today_count = counter.messages_sent if counter else 0
             
@@ -1045,7 +1016,11 @@ class TelegramClientManager:
         db = SessionLocal()
         client = await self.get_client(db, account_id)
         db.close()
-        if not client: return
+        if not client:
+            return
+        if getattr(client, "_scoutrix_listener_attached", False):
+            return
+        client._scoutrix_listener_attached = True
 
         @client.on(events.NewMessage(incoming=True))
         async def handler(event):
@@ -1060,8 +1035,9 @@ class TelegramClientManager:
                 if lead:
                     if lead.status == "Contacted": lead.status = "Replied"
                     lead.replied_at = datetime.utcnow()
-                    await self.broadcast({"type": "new_reply", "account_id": account_id, "username": username, "message": event.text})
                 await self.db_commit_retry(db_inner)
+                if lead:
+                    await self.broadcast({"type": "new_reply", "account_id": account_id, "username": username, "message": event.text})
             finally:
                 db_inner.close()
 

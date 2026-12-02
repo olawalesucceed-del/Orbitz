@@ -13,9 +13,14 @@ load_dotenv()
 
 DATABASE_URL = os.getenv("DATABASE_URL", "sqlite:///./scout.db")
 
+if DATABASE_URL.startswith("sqlite:////app/data/"):
+    os.makedirs("/app/data", exist_ok=True)
+
+connect_args = {"check_same_thread": False, "timeout": 10} if DATABASE_URL.startswith("sqlite") else {}
+
 engine = create_engine(
-    DATABASE_URL, 
-    connect_args={"check_same_thread": False, "timeout": 10}
+    DATABASE_URL,
+    connect_args=connect_args
 )
 SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
 Base = declarative_base()

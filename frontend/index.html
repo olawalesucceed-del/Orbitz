@@ -127,7 +127,7 @@
     <!-- ═══════════ PREMIUM AUTH OVERLAY ═══════════ -->
     <div id="auth-overlay" class="auth-overlay" style="display:none">
       <div class="auth-bg-gradient" style="overflow:hidden; background:linear-gradient(135deg,#0f172a 0%,#1e3a5f 40%,#0c2340 100%);">
-        <video autoplay muted loop playsinline preload="auto"
+        <video autoplay muted loop playsinline preload="metadata"
           class="auth-portrait"
           style="width:100%; height:100%; object-fit:cover; object-position:center; display:block;"
           poster="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='1' height='1'%3E%3C/svg%3E">
@@ -164,7 +164,7 @@
             <div id="qr-expired-overlay" class="qr-expired-overlay" style="display:none;">
               <div class="qr-expired-icon">⌛</div>
               <div class="qr-expired-title">QR Code Expired</div>
-              <div class="qr-expired-sub">Security tokens refresh every minute</div>
+              <div class="qr-expired-sub">Security tokens refresh periodically</div>
               <button type="button" id="qr-reload-btn" class="qr-refresh-action-btn">
                 <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><path d="M21.5 2v6h-6M21.34 15.57a10 10 0 1 1-.57-8.38l5.67-5.67"/></svg>
                 Refresh QR Code

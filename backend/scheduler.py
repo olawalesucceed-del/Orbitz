@@ -258,9 +258,14 @@ async def auto_post_job():
                 # Update timestamp first to prevent concurrent double-posts
                 set_setting(db, acc.id, "last_autopost_timestamp", str(now_ts))
                 result = await client_manager.post_to_groups(acc.id, message)
-                posted = result.get("posted", 0)
-                logger.info(f"[AutoPost] Successfully posted to {posted} groups for {acc.session_name}")
-                set_setting(db, acc.id, "last_autopost_status", f"Posted to {posted} groups at {datetime.now().strftime('%H:%M')}")
+                if result.get("success"):
+                    posted = result.get("posted", 0)
+                    logger.info(f"[AutoPost] Successfully posted to {posted} groups for {acc.session_name}")
+                    set_setting(db, acc.id, "last_autopost_status", f"Posted to {posted} groups at {datetime.now().strftime('%H:%M')}")
+                else:
+                    err = result.get("error", "Unknown error")
+                    logger.warning(f"[AutoPost] Failed for {acc.session_name}: {err}")
+                    set_setting(db, acc.id, "last_autopost_status", f"Failed: {err[:80]}")
                 await asyncio.sleep(5)  # small gap between accounts
             except Exception as e:
                 logger.error(f"[AutoPost] Error for account {acc.id}: {e}")

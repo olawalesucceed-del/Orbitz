@@ -19,9 +19,12 @@ if (window.location.protocol === 'file:') {
     if (window.location.port !== '8000') {
         API = window.location.protocol + '//' + window.location.hostname + ':8000';
     }
+} else if (window.location.hostname.endsWith('.onrender.com')) {
+    // Served directly by the Render FastAPI backend — use same origin
+    API = '';
 } else {
     // Production (e.g. Vercel frontend talking to Render backend)
-    API = 'https://scoutrix.onrender.com';
+    API = 'https://orbitz.onrender.com';
 }
 function getFullAvatarUrl(path) {
     if (!path) return null;
@@ -126,7 +129,12 @@ function connectWS() {
   ws = new WebSocket(`${wsBase}/ws`);
 
   ws.onopen = () => {
-    document.getElementById('ws-indicator').style.opacity = '1';
+    const wsInd = document.getElementById('ws-indicator');
+    if (wsInd) wsInd.style.opacity = '1';
+    const dot = document.getElementById('status-dot');
+    const txt = document.getElementById('status-text');
+    if (dot) { dot.classList.add('connected'); dot.classList.remove('disconnected'); }
+    if (txt) txt.textContent = 'Connected';
     clearTimeout(wsReconnectTimer);
   };
 
@@ -138,8 +146,13 @@ function connectWS() {
   };
 
   ws.onclose = () => {
-    document.getElementById('ws-indicator').style.opacity = '0.3';
-    wsReconnectTimer = setTimeout(connectWS, 5000);
+    const wsInd = document.getElementById('ws-indicator');
+    if (wsInd) wsInd.style.opacity = '0.3';
+    const dot = document.getElementById('status-dot');
+    const txt = document.getElementById('status-text');
+    if (dot) { dot.classList.remove('connected'); dot.classList.add('disconnected'); }
+    if (txt) txt.textContent = currentToken ? 'Reconnecting...' : 'Disconnected';
+    if (currentToken) wsReconnectTimer = setTimeout(connectWS, 5000);
   };
 
   ws.onerror = () => ws.close();
@@ -174,6 +187,12 @@ function refreshCurrentPage() {
   if (page === 'dashboard' && window._dashboardRefresh) window._dashboardRefresh();
 }
 
+function escapeHtml(str) {
+  if (!str) return '';
+  return String(str).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
+}
+window.escapeHtml = escapeHtml;
+
 function addActivityItem({ icon, text, class: cls }) {
   const feed = document.getElementById('activity-feed');
   if (!feed) return;
@@ -183,7 +202,7 @@ function addActivityItem({ icon, text, class: cls }) {
   item.innerHTML = `
     <span class="activity-icon">${icon}</span>
     <div style="flex:1">
-        <span class="activity-text">${text}</span>
+        <span class="activity-text">${escapeHtml(text)}</span>
         <div class="activity-time">${now.toLocaleTimeString()}</div>
     </div>
   `;
@@ -197,8 +216,24 @@ async function apiFetch(path, options = {}) {
     const headers = { 'Content-Type': 'application/json' };
     if (currentToken) headers['Authorization'] = `Bearer ${currentToken}`;
     const res = await fetch(`${API}${path}`, { ...options, headers: { ...headers, ...options.headers } });
-    if (res.status === 401) { logout(); return { success: false, error: 'Session Expired' }; }
-    return await res.json();
+    if (res.status === 401) { logout(); return { success: false, _status: 401, error: 'Session Expired' }; }
+    const text = await res.text();
+    let data = null;
+    try {
+      data = text ? JSON.parse(text) : {};
+    } catch {
+      return {
+        success: false,
+        _status: res.status,
+        error: res.status >= 500
+          ? 'Server is starting up. Please retry in a few seconds.'
+          : `Unexpected server response (HTTP ${res.status})`
+      };
+    }
+    if (data && typeof data === 'object' && !Array.isArray(data)) {
+      data._status = res.status;
+    }
+    return data;
   } catch (e) {
     console.error("apiFetch error:", e);
     return { success: false, error: `Connection Error: ${e.message}` };
@@ -208,6 +243,7 @@ async function apiFetch(path, options = {}) {
 // ─── Toast ──────────────────────────────────────────────────────────────────
 function showToast(message, type = 'info', duration = 4000) {
   const container = document.getElementById('toast-container');
+  if (!container) return;
   const toast = document.createElement('div');
   toast.className = `toast ${type}`;
   const icons = { success: '✅', error: '❌', warning: '⚠️', info: 'ℹ️' };
@@ -222,6 +258,7 @@ function showToast(message, type = 'info', duration = 4000) {
 // ─── Auth ───────────────────────────────────────────────────────────────────
 let qrPollInterval = null;
 let currentQrToken = null;
+let qrAutoRefreshCount = 0;
 
 function showAuth() {
   const overlay = document.getElementById('auth-overlay');
@@ -266,6 +303,7 @@ function showAuth() {
         tabPhone.style.boxShadow = 'none';
     }
     
+    qrAutoRefreshCount = 0;
     startQrFlow();
   }
 }
@@ -273,18 +311,39 @@ function showAuth() {
 window.logout = function logout() {
   try {
     localStorage.removeItem('token');
-    localStorage.clear();
-    sessionStorage.clear();
+    localStorage.removeItem('last_active_account');
+    sessionStorage.removeItem('advisory_2027_shown');
   } catch(e) {}
 
   currentToken = null;
+  currentQrToken = null;
+  qrAutoRefreshCount = 0;
+
   if (qrPollInterval) {
     clearInterval(qrPollInterval);
     qrPollInterval = null;
   }
+  clearTimeout(wsReconnectTimer);
+  if (ws) {
+    try {
+      ws.onclose = null;
+      ws.close();
+    } catch(e) {}
+    ws = null;
+  }
 
-  // Immediately redirect to clean root URL (login screen)
-  window.location.replace(window.location.origin + '/');
+  const pageContainer = document.getElementById('page-container');
+  if (pageContainer) pageContainer.innerHTML = '';
+  const modal = document.getElementById('billing-advisory-modal');
+  if (modal) modal.style.display = 'none';
+
+  if (window.location.protocol !== 'file:' && window.history && window.history.replaceState) {
+    window.history.replaceState(null, '', '/');
+  } else {
+    window.location.hash = '';
+  }
+
+  showAuth();
 };
 
 // ─── Dual Auth Tabs ─────────────────────────────────────────────────────────
@@ -337,11 +396,17 @@ async function startQrFlow() {
     if (form2fa) form2fa.style.display = 'none';
     if (!container) return;
     
-    container.innerHTML = '<div class="spinner" style="width:44px;height:44px;border-width:3px;border-top-color:#0284c7;"></div>';
+    container.innerHTML = '<div style="display:flex;flex-direction:column;align-items:center;gap:12px;"><div class="spinner" style="width:44px;height:44px;border-width:3px;border-top-color:#0284c7;"></div><span id="qr-loading-hint" style="font-size:12px;color:#64748b;font-weight:600;">Generating QR...</span></div>';
     if (loader) loader.style.display = 'none';
+
+    const slowTimer = setTimeout(() => {
+        const hint = document.getElementById('qr-loading-hint');
+        if (hint) hint.textContent = 'Connecting to server (may take a moment if waking up)...';
+    }, 3000);
     
     try {
         const res = await apiFetch('/auth/qr/start', { method: 'POST' });
+        clearTimeout(slowTimer);
         if (res && res.success) {
             container.innerHTML = '';
             if (typeof QRCode === 'undefined') {
@@ -349,14 +414,13 @@ async function startQrFlow() {
                 return;
             }
 
-            // Adjusted QR Code size for a balanced display
             new QRCode(container, {
                 text: res.url,
                 width: 256,
                 height: 256,
                 colorDark: "#000000",
                 colorLight: "#ffffff",
-                correctLevel: QRCode.CorrectLevel.H
+                correctLevel: QRCode.CorrectLevel.M
             });
             currentQrToken = res.token_id;
             if (loader) loader.style.display = 'inline-flex';
@@ -364,12 +428,13 @@ async function startQrFlow() {
             // Start Polling every 2s
             qrPollInterval = setInterval(pollQrStatus, 2000);
         } else {
-            const errMsg = res?.detail || res?.error || 'QR generation failed';
+            const errMsg = escapeHtml(res?.detail || res?.error || 'QR generation failed');
             container.innerHTML = `<div style="color:#ef4444;font-size:14px;padding:16px;text-align:center;font-weight:600;">${errMsg}<br><br><button onclick="startQrFlow()" class="qr-refresh-action-btn" style="margin:0 auto;">Retry</button></div>`;
-            showToast(errMsg, 'error');
+            showToast(res?.detail || res?.error || 'QR generation failed', 'error');
         }
     } catch (e) {
-        container.innerHTML = '<div style="color:#ef4444;font-size:14px;padding:16px;text-align:center;font-weight:600;">Cannot connect to backend server.<br><span style="font-size:12px;font-weight:400;color:#64748b;">Ensure the backend is running on port 8000.</span><br><br><button onclick="startQrFlow()" class="qr-refresh-action-btn" style="margin:0 auto;">Retry</button></div>';
+        clearTimeout(slowTimer);
+        container.innerHTML = '<div style="color:#ef4444;font-size:14px;padding:16px;text-align:center;font-weight:600;">Cannot connect to backend server.<br><span style="font-size:12px;font-weight:400;color:#64748b;">Please retry in a few seconds.</span><br><br><button onclick="startQrFlow()" class="qr-refresh-action-btn" style="margin:0 auto;">Retry</button></div>';
     }
 }
 
@@ -380,10 +445,12 @@ async function pollQrStatus() {
         if (res && res.status === 'success') {
             clearInterval(qrPollInterval);
             qrPollInterval = null;
+            qrAutoRefreshCount = 0;
             localStorage.setItem('token', res.access_token);
             currentToken = res.access_token;
             document.getElementById('auth-overlay').style.display = 'none';
             showToast('Login successful! Welcome to Scoutrix.', 'success');
+            connectWS();
             navigate('dashboard');
             setTimeout(show2027AdvisoryModal, 400);
         } else if (res && res.status === 'password_needed') {
@@ -399,9 +466,14 @@ async function pollQrStatus() {
                 if (passInput) passInput.focus();
             }
             showToast('Two-factor authentication required. Enter your password below.', 'info');
-        } else if (res && (res.status === 'timeout' || res.status === 'failed')) {
+        } else if (res && (res.status === 'timeout' || res.status === 'failed' || res._status === 404)) {
             clearInterval(qrPollInterval);
             qrPollInterval = null;
+            if (res.status === 'timeout' && qrAutoRefreshCount < 2) {
+                qrAutoRefreshCount++;
+                startQrFlow();
+                return;
+            }
             const expiredOverlay = document.getElementById('qr-expired-overlay');
             if (expiredOverlay) {
                 expiredOverlay.style.display = 'flex';
@@ -444,6 +516,7 @@ document.getElementById('qr-2fa-form')?.addEventListener('submit', async (e) => 
             currentToken = res.access_token;
             document.getElementById('auth-overlay').style.display = 'none';
             showToast('Login successful! Welcome to Scoutrix.', 'success');
+            connectWS();
             navigate('dashboard');
             setTimeout(show2027AdvisoryModal, 400);
         } else {
@@ -459,6 +532,7 @@ document.getElementById('qr-2fa-form')?.addEventListener('submit', async (e) => 
 
 // Refresh button on QR expired overlay
 document.getElementById('qr-reload-btn')?.addEventListener('click', () => {
+    qrAutoRefreshCount = 0;
     startQrFlow();
 });
 
@@ -535,6 +609,7 @@ document.getElementById('auth-code-form')?.addEventListener('submit', async (e) 
       currentToken = res.access_token;
       document.getElementById('auth-overlay').style.display = 'none';
       showToast('Login successful! Welcome to Scoutrix.', 'success');
+      connectWS();
       navigate('dashboard');
       setTimeout(show2027AdvisoryModal, 400);
     } else {
@@ -600,6 +675,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
 
   if (currentToken) {
+    connectWS();
     navigate(window.location.hash.replace('#', '') || 'dashboard');
     if (sessionStorage.getItem('advisory_2027_shown') !== 'true') {
       setTimeout(show2027AdvisoryModal, 500);
@@ -608,7 +684,6 @@ document.addEventListener('DOMContentLoaded', () => {
     showAuth();
   }
 
-  connectWS();
   initParticleAnimation(); 
 });
 
