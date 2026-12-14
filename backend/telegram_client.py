@@ -94,7 +94,7 @@ class TelegramClientManager:
         if self.broadcast_callback:
             await self.broadcast_callback(message)
 
-    async def get_client(self, db, account_id: int) -> Optional[TelegramClient]:
+    async def get_client(self, db, account_id: int, allow_unauthorized: bool = False) -> Optional[TelegramClient]:
         if account_id in self.clients and self.clients[account_id].is_connected():
             return self.clients[account_id]
 
@@ -133,6 +133,9 @@ class TelegramClientManager:
                 if account_id not in self.monitoring_tasks or self.monitoring_tasks[account_id].done():
                     self.monitoring_tasks[account_id] = asyncio.create_task(self.start_reply_listener(account_id))
                 return client
+            if allow_unauthorized and client.is_connected():
+                self.clients[account_id] = client
+                return client
         except Exception as e:
             logger.error(f"Failed to connect client for account {account_id}: {e}")
             # Try to disconnect safely if it partially connected
@@ -165,7 +168,7 @@ class TelegramClientManager:
 
     async def send_code(self, db, account_id: int, phone: str) -> dict:
         try:
-            client = await self.get_client(db, account_id)
+            client = await self.get_client(db, account_id, allow_unauthorized=True)
             if not client:
                 return {"success": False, "error": "Could not initialize client"}
             result = await client.send_code_request(phone)
@@ -177,7 +180,7 @@ class TelegramClientManager:
 
     async def verify_code(self, db, account_id: int, phone: str, code: str, phone_code_hash: str, password: str = None) -> dict:
         try:
-            client = await self.get_client(db, account_id)
+            client = await self.get_client(db, account_id, allow_unauthorized=True)
             if not client:
                 return {"success": False, "error": "Could not initialize client"}
             

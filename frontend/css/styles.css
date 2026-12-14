@@ -532,13 +532,22 @@ input::placeholder { color: var(--text-muted); }
   width: 100%;
   max-width: 560px;
   background: #ffffff;
-  padding: 44px 40px;
+  padding: 28px 36px;
   display: flex;
   flex-direction: column;
-  justify-content: center;
+  justify-content: safe center;
   box-shadow: -20px 0 50px rgba(0,0,0,0.06);
   color: #0f172a;
   overflow-y: auto;
+}
+
+.auth-card > * {
+  flex-shrink: 0;
+}
+
+.auth-tabs {
+  flex-shrink: 0;
+  min-height: 44px;
 }
 
 .auth-icon-wrapper {
@@ -579,18 +588,18 @@ input::placeholder { color: var(--text-muted); }
 
 .qr-massive-card {
   position: relative;
-  width: 326px;
-  height: 326px;
+  width: 290px;
+  height: 290px;
   max-width: 100%;
   background: #ffffff;
-  border-radius: 24px;
+  border-radius: 22px;
   border: 2px solid #e2e8f0;
   box-shadow: 0 14px 40px -8px rgba(15, 23, 42, 0.08), 0 0 0 1px rgba(2, 132, 199, 0.12);
   display: flex;
   align-items: center;
   justify-content: center;
-  margin: 0 auto 16px auto;
-  padding: 20px;
+  margin: 0 auto 12px auto;
+  padding: 16px;
   overflow: hidden;
   transition: transform 0.2s ease, box-shadow 0.2s ease;
 }
@@ -601,8 +610,8 @@ input::placeholder { color: var(--text-muted); }
 }
 
 .qr-code-box {
-  width: 286px;
-  height: 286px;
+  width: 256px;
+  height: 256px;
   max-width: 100%;
   display: flex;
   align-items: center;
@@ -612,8 +621,8 @@ input::placeholder { color: var(--text-muted); }
 .qr-code-box img, .qr-code-box canvas {
   width: 100% !important;
   height: 100% !important;
-  max-width: 286px !important;
-  max-height: 286px !important;
+  max-width: 256px !important;
+  max-height: 256px !important;
   object-fit: contain;
   border-radius: 10px;
 }
@@ -683,7 +692,7 @@ input::placeholder { color: var(--text-muted); }
   border: 1px solid #bbf7d0;
   padding: 6px 18px;
   border-radius: 9999px;
-  margin-bottom: 18px;
+  margin-bottom: 12px;
 }
 
 .qr-status-pulse {

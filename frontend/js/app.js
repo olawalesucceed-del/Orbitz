@@ -405,7 +405,11 @@ async function startQrFlow() {
     }, 3000);
     
     try {
-        const res = await apiFetch('/auth/qr/start', { method: 'POST' });
+        let res = await apiFetch('/auth/qr/start', { method: 'POST' });
+        if ((!res || !res.success) && (!res?._status || res._status >= 500)) {
+            await new Promise(r => setTimeout(r, 1500));
+            res = await apiFetch('/auth/qr/start', { method: 'POST' });
+        }
         clearTimeout(slowTimer);
         if (res && res.success) {
             container.innerHTML = '';

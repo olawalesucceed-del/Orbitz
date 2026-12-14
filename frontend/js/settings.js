@@ -396,7 +396,7 @@ async function refreshAccountCards() {
   const container = document.getElementById('accounts-list');
   if (!container) return;
   const accounts = await apiFetch('/auth/accounts');
-  if (!accounts || accounts.length === 0) {
+  if (!Array.isArray(accounts) || accounts.length === 0) {
     container.innerHTML = `
       <div style="text-align:center;padding:36px;color:#94a3b8;">
         <div style="font-size:40px;margin-bottom:10px;">📱</div>
